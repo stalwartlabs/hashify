@@ -159,4 +159,4 @@ at your option.
 
 ## Copyright
 
-Copyright (C) 2025, Stalwart Labs LLC
+Copyright (C) 2025, Stalwart Labs

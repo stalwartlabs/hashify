@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 /*
- * SPDX-FileCopyrightText: 2025 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2025 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
