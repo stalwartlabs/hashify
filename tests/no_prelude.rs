@@ -37,6 +37,18 @@ macro_rules! lookups {
                 )
             }
 
+            fn map_ignore_case_words(
+                key: &[::core::primitive::u8],
+            ) -> ::core::option::Option<&'static &'static ::core::primitive::str> {
+                ::hashify::map_ignore_case_words!(
+                    key,
+                    0,
+                    0,
+                    &'static ::core::primitive::str,
+                    $($key => $key),+
+                )
+            }
+
             fn set(key: &[::core::primitive::u8]) -> ::core::primitive::bool {
                 ::hashify::set!(key, $($key),+)
             }

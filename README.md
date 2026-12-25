@@ -16,6 +16,7 @@ Each invocation picks its own lookup strategy from the number of keys: a `gperf 
 | `set!(key, "k", ...)` | `bool` |
 | `fnc_map!(key, "k" => expr, ..., _ => default)` | the value of the matching arm, or of `default` |
 | `map_ignore_case!`, `set_ignore_case!`, `fnc_map_ignore_case!` | the same, ignoring ASCII case |
+| `map_ignore_case_words!(key, first, last, Type, "k" => value, ...)` | as `map_ignore_case!`, for callers that already hold the first and last eight bytes of the key |
 
 `key` is an expression that can be sliced to `&[u8]`: a byte slice, a byte array or a reference to one, or a `Vec<u8>`. Pass strings with `as_bytes()`.
 
@@ -127,13 +128,15 @@ rustc runs a proc macro again every time it compiles the crate that invokes it, 
 
 ## Lookup strategies
 
-The macro splits the keys by length. Keys of up to 16 bytes are stored in a table as two 64-bit words read from both ends of the key plus the key length, so a lookup compares three integers and never calls `memcmp` or follows a pointer. Longer keys go to a second table and are compared eight bytes at a time.
+The macro splits the keys by length. Keys of up to 16 bytes are stored in a table as two 64-bit words read from both ends of the key plus the key length, so a lookup compares three integers and never calls `memcmp` or follows a pointer. Longer keys go to a second table and are compared eight bytes at a time; their hash also reads only the two ends and the length, unless two keys of the set share them or bytes 5 to 8 of a key are all zero.
 
 Each table uses one of three strategies:
 
 - **Up to 3 keys**: a decision tree of `match` statements on the key length and on one byte, or the XOR of two bytes, that tells the keys apart. This is the approach of `gperf --switch`, and the compiler turns it into inline comparisons against constants. With four or more arms the compiler emits a jump table, whose indirect branch mispredicts on almost every lookup when keys arrive in random order, so larger sets use a table.
 - **4 to 64 keys**: a flat table. The macro searches for a seed that sends every key to its own slot in a power-of-two table, so a lookup is one multiplication, a shift and one table load.
 - **More than 64 keys**: a minimal perfect hash function. Keys are grouped into buckets, each bucket stores one byte (its pilot), and a key's slot is computed from its hash and the pilot with two multiply-high operations. The pilot search evicts conflicting buckets the way cuckoo hashing does, which is what lets one byte per bucket suffice. For typical inputs the table ends up with exactly one slot per key. Larger or harder key sets fall back to at most 5% spare slots.
+
+`map_ignore_case_words!` uses one table for keys of every length, also for one to three keys, and looks it up with the two words that the caller passes. If two keys of the same length share both words, it expands to the same code as `map_ignore_case!`.
 
 The macro builds a second set of tables from a 32-bit hash and selects it with `#[cfg(target_pointer_width)]`, so 32-bit targets do not pay for 64-bit multiplication.
 

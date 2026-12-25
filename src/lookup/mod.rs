@@ -15,7 +15,7 @@ mod hasher;
 mod switch;
 
 use builder::Mphf;
-use hasher::{HashWord, SHORT_KEY_MAX_LEN, Words};
+use hasher::{Case, HashWord, SHORT_KEY_MAX_LEN, Words};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use switch::{Leaves, Switch};
@@ -47,6 +47,8 @@ struct Table<H> {
     entries: Vec<usize>,
     min_len: usize,
     max_len: usize,
+    case: Case,
+    is_sampled: bool,
     mphf: Mphf<H>,
 }
 
@@ -74,20 +76,49 @@ impl<'x> Lookup<'x> {
             return self.switch(name);
         }
 
-        let lookup = match (self.lookup::<u32>(name), self.lookup::<u64>(name)) {
-            (Some(lookup_32), Some(lookup_64)) => code! {{
+        match Self::by_width(self.lookup::<u32>(name), self.lookup::<u64>(name)) {
+            Ok(lookup) => self.dispatch(lookup),
+            Err(error) => error,
+        }
+    }
+
+    pub(crate) fn expand_words(&self, name: &Expr, first: &Expr, last: &Expr) -> TokenStream {
+        let entries: Vec<usize> = (0..self.keys.len()).collect();
+        self.has_distinct_words(&entries)
+            .then(|| {
+                Self::by_width(
+                    self.words_lookup::<u32>(name, first, last),
+                    self.words_lookup::<u64>(name, first, last),
+                )
+                .ok()
+            })
+            .flatten()
+            .unwrap_or_else(|| {
+                let lookup = self.expand(name);
+                code! {{
+                    let _: (::core::primitive::u64, ::core::primitive::u64) = (#first, #last);
+                    #lookup
+                }}
+            })
+    }
+
+    fn by_width(
+        lookup_32: Option<TokenStream>,
+        lookup_64: Option<TokenStream>,
+    ) -> Result<TokenStream, TokenStream> {
+        match (lookup_32, lookup_64) {
+            (Some(lookup_32), Some(lookup_64)) => Ok(code! {{
                 #[cfg(target_pointer_width = "64")]
                 let __value = #lookup_64;
                 #[cfg(not(target_pointer_width = "64"))]
                 let __value = #lookup_32;
                 __value
-            }},
-            (Some(lookup), None) | (None, Some(lookup)) => lookup,
+            }}),
+            (Some(lookup), None) | (None, Some(lookup)) => Ok(lookup),
             (None, None) => {
-                return code! { ::core::compile_error!("failed to resolve hash collision") };
+                Err(code! { ::core::compile_error!("failed to resolve hash collision") })
             }
-        };
-        self.dispatch(lookup)
+        }
     }
 
     fn key(name: &Expr) -> TokenStream {
@@ -166,18 +197,24 @@ impl<'x> Lookup<'x> {
         if !(H::fits(short.len()) && H::fits(long.len())) {
             return None;
         }
-        let short = self.table::<H, _>(
-            short,
-            |key| (Words::of(key), key.len()),
-            |&(words, len), seeds| H::hash_flat(words, len, seeds),
-            |&(words, len), seeds| H::hash_short(words, len, seeds),
-        )?;
-        let long = self.table::<H, _>(
-            long,
-            |key| key,
-            |key, seeds| H::hash_long(key, seeds),
-            |key, seeds| H::hash_long(key, seeds),
-        )?;
+        let short = self.words_table::<H>(short, Words::of)?;
+        let sampled = self
+            .has_sampled_words(&long)
+            .then(|| self.words_table::<H>(long.clone(), Words::of))
+            .flatten();
+        let long = match sampled {
+            Some(table) => table,
+            None => {
+                let case = self.case(&long);
+                self.table::<H, _>(
+                    long,
+                    false,
+                    |key| case.normalized_key(key),
+                    |key, seeds| H::hash_long(key, seeds),
+                    |key, seeds| H::hash_long(key, seeds),
+                )?
+            }
+        };
 
         let not_found = self.not_found();
         let body = short
@@ -199,9 +236,45 @@ impl<'x> Lookup<'x> {
         }})
     }
 
+    fn case(&self, entries: &[usize]) -> Case {
+        Case::new(entries.iter().map(|&idx| self.keys[idx]), self.ignore_case)
+    }
+
+    fn has_distinct_words(&self, entries: &[usize]) -> bool {
+        let mut words: Vec<(Words, usize)> = entries
+            .iter()
+            .map(|&idx| (Words::padded(self.keys[idx]), self.keys[idx].len()))
+            .collect();
+        words.sort_unstable();
+        words.windows(2).all(|pair| pair[0] != pair[1])
+    }
+
+    fn has_sampled_words(&self, entries: &[usize]) -> bool {
+        entries
+            .iter()
+            .all(|&idx| Words::of(self.keys[idx]).a > u64::from(u32::MAX))
+            && self.has_distinct_words(entries)
+    }
+
+    fn words_table<H: HashWord>(
+        &self,
+        entries: Vec<usize>,
+        words: impl Fn(&[u8]) -> Words,
+    ) -> Option<Option<Table<H>>> {
+        let case = self.case(&entries);
+        self.table::<H, _>(
+            entries,
+            true,
+            |key| (words(key).normalized(case), key.len()),
+            |&(words, len), seeds| H::hash_flat(words, len, seeds),
+            |&(words, len), seeds| H::hash_short(words, len, seeds),
+        )
+    }
+
     fn table<H: HashWord, K>(
         &self,
         entries: Vec<usize>,
+        is_sampled: bool,
         input: impl Fn(&'x [u8]) -> K,
         flat_hash: impl Fn(&K, &[H; 3]) -> H,
         hash: impl Fn(&K, &[H; 3]) -> H,
@@ -217,10 +290,13 @@ impl<'x> Lookup<'x> {
         let lens = entries.iter().map(|&idx| self.keys[idx].len());
         let min_len = lens.clone().min().unwrap_or_default();
         let max_len = lens.max().unwrap_or_default();
+        let case = self.case(&entries);
         Some(Some(Table {
             entries,
             min_len,
             max_len,
+            case,
+            is_sampled,
             mphf,
         }))
     }
@@ -297,18 +373,12 @@ impl<'x> Lookup<'x> {
     }
 
     fn short_lookup<H: HashWord>(&self, table: &Table<H>) -> TokenStream {
-        let Mphf {
-            seeds,
-            pilots,
-            slots,
-        } = &table.mphf;
+        let Mphf { pilots, slots, .. } = &table.mphf;
         let hash_ty = H::ty();
-        let words = Words::tokens(table.min_len, table.max_len, self.ignore_case);
-        let hash = if pilots.is_empty() {
-            H::hash_flat_tokens(seeds)
-        } else {
-            H::hash_short_tokens(seeds)
-        };
+        let raw = Words::tokens(table.min_len, table.max_len);
+        let words = Words::normalized_tokens(table.case);
+        let hash = table.mphf.words_hash_tokens();
+        let [first, last] = Self::words_match(table.case);
         let slots_len = slots.len();
         let locate = Self::locate::<H>(pilots, slots_len);
 
@@ -344,11 +414,12 @@ impl<'x> Lookup<'x> {
         code! {{
             #fill
             static __TABLE: [#row_ty; #slots_len] = [#(#rows),*];
+            let __raw: (::core::primitive::u64, ::core::primitive::u64) = #raw;
             let __words: (::core::primitive::u64, ::core::primitive::u64) = #words;
             let __hash: #hash_ty = #hash;
             #locate
-            if (__entry.0 == __words.0)
-                & (__entry.1 == __words.1)
+            if #first
+                & #last
                 & (__entry.2 as ::core::primitive::usize == __len)
             {
                 #found
@@ -365,7 +436,18 @@ impl<'x> Lookup<'x> {
             slots,
         } = &table.mphf;
         let hash_ty = H::ty();
-        let hash = H::hash_long_tokens(seeds, self.ignore_case);
+        let hash = if table.is_sampled {
+            let raw = Words::tokens(table.min_len, table.max_len);
+            let words = Words::normalized_tokens(table.case);
+            let hash = table.mphf.words_hash_tokens();
+            code! {{
+                let __raw: (::core::primitive::u64, ::core::primitive::u64) = #raw;
+                let __words: (::core::primitive::u64, ::core::primitive::u64) = #words;
+                #hash
+            }}
+        } else {
+            H::hash_long_tokens(seeds, table.case)
+        };
         let slots_len = slots.len();
         let locate = Self::locate::<H>(pilots, slots_len);
 
@@ -384,18 +466,23 @@ impl<'x> Lookup<'x> {
             Some(payload_ty) => code! { (&[::core::primitive::u8], #payload_ty) },
             None => code! { (&[::core::primitive::u8],) },
         };
-        let chunk = hasher::lower_tokens(
-            code!(::core::primitive::u64::from_le_bytes(*__lhs)),
-            self.ignore_case,
-        );
-        let last = hasher::lower_tokens(
-            code!(
+        let chunk = Self::chunk_matches(table.case);
+        let last = {
+            let raw = code!(
                 __key
                     .last_chunk::<8>()
                     .map_or(0, |__last| ::core::primitive::u64::from_le_bytes(*__last))
-            ),
-            self.ignore_case,
-        );
+            );
+            let expected = code!(
+                __entry
+                    .0
+                    .last_chunk::<8>()
+                    .map_or(0, |__last| ::core::primitive::u64::from_le_bytes(*__last))
+            );
+            table
+                .case
+                .matches(raw.clone(), table.case.normalize(raw), expected)
+        };
         let found = self.found(code!(1));
         let not_found = self.not_found();
 
@@ -412,19 +499,97 @@ impl<'x> Lookup<'x> {
                         __key.as_chunks::<8>().0.iter(),
                         __entry.0.as_chunks::<8>().0,
                     ),
-                    |(__lhs, __rhs)| #chunk == ::core::primitive::u64::from_le_bytes(*__rhs),
+                    |(__lhs, __rhs)| #chunk,
                 )
                 && #last
-                    == __entry
-                        .0
-                        .last_chunk::<8>()
-                        .map_or(0, |__last| ::core::primitive::u64::from_le_bytes(*__last))
             {
                 #found
             } else {
                 #not_found
             }
         }}
+    }
+
+    fn words_lookup<H: HashWord>(
+        &self,
+        name: &Expr,
+        first: &Expr,
+        last: &Expr,
+    ) -> Option<TokenStream> {
+        if !H::fits(self.keys.len()) {
+            return None;
+        }
+        let key = Self::key(name);
+        let raw = code! {
+            let __raw: (::core::primitive::u64, ::core::primitive::u64) = (#first, #last);
+        };
+        let not_found = self.not_found();
+        let table = self.words_table::<H>((0..self.keys.len()).collect(), Words::padded)??;
+        let Mphf { pilots, slots, .. } = &table.mphf;
+        let hash_ty = H::ty();
+        let words = Words::normalized_tokens(table.case);
+        let hash = table.mphf.words_hash_tokens();
+        let slots_len = slots.len();
+        let locate = Self::locate::<H>(pilots, slots_len);
+        let [first, last] = Self::words_match(table.case);
+        let chunk = Self::chunk_matches(table.case);
+        let rows = slots.iter().map(|&slot| {
+            let key = self.keys[slot.unwrap_or_default()];
+            let Words { a, b } = Words::padded(key);
+            let key = LitByteStr::new(key, Span::mixed_site());
+            let payload = self.payload_row(slot);
+            code! { (#a, #b, #key, #payload) }
+        });
+        let payload_ty = self.payload_ty();
+        let fill = self.fill(&table);
+        let found = self.found(code!(3));
+
+        Some(code! {{
+            #fill
+            static __TABLE: [(
+                ::core::primitive::u64,
+                ::core::primitive::u64,
+                &[::core::primitive::u8],
+                #payload_ty,
+            ); #slots_len] = [#(#rows),*];
+            #raw
+            #key
+            let __words: (::core::primitive::u64, ::core::primitive::u64) = #words;
+            let __hash: #hash_ty = #hash;
+            #locate
+            if #first
+                & #last
+                & (__entry.2.len() == __len)
+                && ::core::iter::Iterator::all(
+                    &mut ::core::iter::Iterator::skip(
+                        ::core::iter::Iterator::zip(
+                            __key.as_chunks::<8>().0.iter(),
+                            __entry.2.as_chunks::<8>().0,
+                        ),
+                        1,
+                    ),
+                    |(__lhs, __rhs)| #chunk,
+                )
+            {
+                #found
+            } else {
+                #not_found
+            }
+        }})
+    }
+
+    fn words_match(case: Case) -> [TokenStream; 2] {
+        [
+            case.matches(code!(__raw.0), code!(__words.0), code!(__entry.0)),
+            case.matches(code!(__raw.1), code!(__words.1), code!(__entry.1)),
+        ]
+    }
+
+    fn chunk_matches(case: Case) -> TokenStream {
+        let raw = code!(::core::primitive::u64::from_le_bytes(*__lhs));
+        let normalized = case.normalize(raw.clone());
+        let expected = code!(::core::primitive::u64::from_le_bytes(*__rhs));
+        case.matches(raw, normalized, expected)
     }
 }
 

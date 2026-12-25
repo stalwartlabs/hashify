@@ -879,3 +879,201 @@ fn single_key_on_either_side_of_the_long_key_split() {
     keys.push((b"short", true));
     check(&keys, false, |key| one_short(key).then_some(true));
 }
+
+#[test]
+fn long_keys_that_differ_only_in_the_middle() {
+    fn exact(key: &[u8]) -> Option<u8> {
+        hashify::map! { key, u8,
+            "x-prefix-one-suffixed" => 1, "x-prefix-two-suffixed" => 2,
+            "x-prefix-six-suffixed" => 3, "x-prefix-ten-suffixed" => 4,
+        }
+        .copied()
+    }
+    fn ignore_case(key: &[u8]) -> Option<u8> {
+        hashify::map_ignore_case! { key, u8,
+            "x-prefix-one-suffixed" => 1, "x-prefix-two-suffixed" => 2,
+            "x-prefix-six-suffixed" => 3, "x-prefix-ten-suffixed" => 4,
+        }
+        .copied()
+    }
+
+    fn ignore_case_letters(key: &[u8]) -> Option<u8> {
+        hashify::map_ignore_case! { key, u8,
+            "x_prefix_one_suffixed" => 1, "x@prefix[two]suffixed" => 2,
+            "x_prefix_six_suffixed" => 3, "x_prefix\\ten^suffixed" => 4,
+            "x_prefix_two_suffixed" => 5,
+        }
+        .copied()
+    }
+    fn ignore_case_bytes(key: &[u8]) -> Option<u8> {
+        hashify::map_ignore_case! { key, u8,
+            "x\u{c9}prefix_one_suffixed" => 1, "x\u{c9}prefix_two_suffixed" => 2,
+            "x\u{c9}prefix{six}suffixed" => 3, "x\u{c9}prefix_ten_suffixed" => 4,
+        }
+        .copied()
+    }
+
+    let pairs = pairs! {
+        b"x-prefix-one-suffixed" => 1, b"x-prefix-two-suffixed" => 2,
+        b"x-prefix-six-suffixed" => 3, b"x-prefix-ten-suffixed" => 4,
+    };
+    check(&pairs, false, exact);
+    check(&pairs, true, ignore_case);
+    let pairs = pairs! {
+        b"x_prefix_one_suffixed" => 1, b"x@prefix[two]suffixed" => 2,
+        b"x_prefix_six_suffixed" => 3, b"x_prefix\\ten^suffixed" => 4,
+        b"x_prefix_two_suffixed" => 5,
+    };
+    check(&pairs, true, ignore_case_letters);
+    let pairs = pairs! {
+        "x\u{c9}prefix_one_suffixed".as_bytes() => 1, "x\u{c9}prefix_two_suffixed".as_bytes() => 2,
+        "x\u{c9}prefix{six}suffixed".as_bytes() => 3, "x\u{c9}prefix_ten_suffixed".as_bytes() => 4,
+    };
+    check(&pairs, true, ignore_case_bytes);
+}
+
+#[test]
+fn ignore_case_maps_with_and_without_symbols_next_to_letters() {
+    fn folded(key: &[u8]) -> Option<u8> {
+        hashify::map_ignore_case! { key, u8,
+            "utf-8" => 1, "us-ascii" => 2, "iso-8859-1" => 3, "?" => 4, " " => 5,
+            "extended-unix-code-packed-format" => 6, "iso-10646-unicode-latin1" => 7,
+        }
+        .copied()
+    }
+    fn folded_letters(key: &[u8]) -> Option<u8> {
+        hashify::map_ignore_case! { key, u8,
+            "utf_8" => 1, "us-ascii" => 2, "iso_8859-1:1987" => 3, "@" => 4, "[^]" => 5, "_" => 6,
+            "extended_unix_code_packed_format" => 7, "iso-10646-unicode-latin1" => 8,
+        }
+        .copied()
+    }
+
+    let pairs = pairs! {
+        b"utf-8" => 1, b"us-ascii" => 2, b"iso-8859-1" => 3, b"?" => 4, b" " => 5,
+        b"extended-unix-code-packed-format" => 6, b"iso-10646-unicode-latin1" => 7,
+    };
+    check(&pairs, true, folded);
+    let pairs = pairs! {
+        b"utf_8" => 1, b"us-ascii" => 2, b"iso_8859-1:1987" => 3, b"@" => 4, b"[^]" => 5,
+        b"_" => 6, b"extended_unix_code_packed_format" => 7, b"iso-10646-unicode-latin1" => 8,
+    };
+    check(&pairs, true, folded_letters);
+}
+
+fn ends(key: &[u8]) -> (u64, u64) {
+    match (key.first_chunk(), key.last_chunk()) {
+        (Some(first), Some(last)) => (u64::from_le_bytes(*first), u64::from_le_bytes(*last)),
+        _ => {
+            let mut word = [0; 8];
+            word[..key.len()].copy_from_slice(key);
+            (u64::from_le_bytes(word), u64::from_le_bytes(word))
+        }
+    }
+}
+
+macro_rules! words_tests {
+    ($($name:ident: [$($key:literal),* $(,)?],)*) => {
+        $(
+            #[test]
+            fn $name() {
+                fn lookup(key: &[u8]) -> Option<&'static str> {
+                    let (first, last) = ends(key);
+                    hashify::map_ignore_case_words!(key, first, last, &'static str,
+                        $($key => $key,)*
+                    )
+                    .copied()
+                }
+
+                let pairs: &[(&[u8], &str)] = &[$(($key.as_bytes(), $key)),*];
+                check(pairs, true, lookup);
+            }
+        )*
+    };
+}
+
+words_tests! {
+    words_single: ["Content-Type"],
+    words_shared_ends: [
+        "x-prefix-one-suffixed", "x-prefix-two-suffixed", "x-prefix-six-suffixed", "date",
+        "x-prefix-ten-suffixed",
+    ],
+    words_shared_ends_folded_letters: [
+        "x_prefix_one_suffixed", "x_prefix_two_suffixed", "x_prefix_six_suffixed", "date",
+        "x_prefix_ten_suffixed",
+    ],
+    words_empty_key: ["", "a", "content-transfer-encoding"],
+    words_folded: [
+        "to", "cc", "bcc", "from", "date", "sender", "subject", "received", "reply-to",
+        "message-id", "mime-version", "content-type", "dkim-signature", "x-original-to?",
+        "list-unsubscribe", "authentication-results", "content-transfer-encoding",
+        "arc-authentication-results", "x-ms-exchange-organization-authas",
+    ],
+    words_folded_letters: [
+        "a_b", "a-b", "x_header", "x-header", "[tag]", "^tag^", "@", "x_original_header_name",
+        "x-original-header-name",
+    ],
+    words_lowered: [
+        "a_b", "A-B", "x_header", "x-header", "[tag]", "{tag}", "\u{e9}t\u{e9}",
+        "\u{c9}t\u{c9}", "x_original_header_name", "x-original-header-name",
+    ],
+    words_with_pilots: [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+        "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "bb", "cc", "dd", "ee", "ff", "gg",
+        "hh", "ii", "jj", "kk", "ll", "mm", "nn", "oo", "pp", "qq", "rr", "ss", "tt", "uu",
+        "vv", "ww", "xx", "yy", "zz", "aaa", "bbb", "ccc", "ddd", "eeeeeeee", "ffffffff",
+        "ggggggggg", "hhhhhhhhhh", "iiiiiiiiiii", "sixteen-letters-", "seventeen-letters",
+        "content-transfer-encoding", "x-ms-exchange-organization-authas",
+        "x-ms-exchange-organization-authsource", "0123456789", "?",
+    ],
+}
+
+#[test]
+fn words_accept_owned_keys() {
+    fn first(key: &[u8]) -> u64 {
+        ends(key).0
+    }
+    fn last(key: &[u8]) -> u64 {
+        ends(key).1
+    }
+    fn distinct(key: Vec<u8>) -> Option<u8> {
+        hashify::map_ignore_case_words!(key, first(&key), last(&key), u8,
+            "content-type" => 1, "date" => 2,
+        )
+        .copied()
+    }
+    fn shared(key: Vec<u8>) -> Option<u8> {
+        hashify::map_ignore_case_words!(key, first(&key), last(&key), u8,
+            "x-prefix-one-suffixed" => 1, "x-prefix-two-suffixed" => 2,
+        )
+        .copied()
+    }
+
+    assert_eq!(distinct(b"Content-Type".to_vec()), Some(1));
+    assert_eq!(distinct(b"Data".to_vec()), None);
+    assert_eq!(shared(b"X-Prefix-Two-Suffixed".to_vec()), Some(2));
+    assert_eq!(shared(b"X-Prefix-Six-Suffixed".to_vec()), None);
+}
+
+#[test]
+fn long_keys_that_start_with_zero_bytes() {
+    fn lookup(key: &[u8]) -> Option<u8> {
+        hashify::map! { key, u8,
+            b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01" => 1,
+            b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02" => 2,
+            b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x03" => 3,
+            b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" => 4,
+            b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" => 5,
+        }
+        .copied()
+    }
+
+    let pairs = pairs! {
+        b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01" => 1,
+        b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02" => 2,
+        b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x03" => 3,
+        b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" => 4,
+        b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" => 5,
+    };
+    check(&pairs, false, lookup);
+}

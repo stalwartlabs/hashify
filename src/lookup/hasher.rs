@@ -12,7 +12,62 @@ pub(crate) const SHORT_KEY_MAX_LEN: usize = 16;
 const SEED_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
 const MAX_EXPECTED_COLLISIONS: u128 = 8;
 
+const CASE_BITS: u64 = 0x2020_2020_2020_2020;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Case {
+    Exact,
+    Fold,
+    FoldLetters,
+    Lower,
+}
+
+impl Case {
+    pub(crate) fn new<'x>(keys: impl Iterator<Item = &'x [u8]>, ignore_case: bool) -> Self {
+        if !ignore_case {
+            return Case::Exact;
+        }
+        keys.flatten().fold(Case::Fold, |case, byte| match byte {
+            b' '..=b'?' | b'a'..=b'z' => case,
+            b'@'..=b'_' if case != Case::Lower => Case::FoldLetters,
+            _ => Case::Lower,
+        })
+    }
+
+    pub(crate) fn normalize(self, word: TokenStream) -> TokenStream {
+        match self {
+            Case::Exact => word,
+            Case::Fold | Case::FoldLetters => code! { (#word | #CASE_BITS) },
+            Case::Lower => ascii_lowercase_tokens(word),
+        }
+    }
+
+    pub(crate) fn normalized_key(self, key: &[u8]) -> Vec<u8> {
+        match self {
+            Case::Fold | Case::FoldLetters => key.iter().map(|byte| byte | b' ').collect(),
+            Case::Exact | Case::Lower => key.to_vec(),
+        }
+    }
+
+    pub(crate) fn matches(
+        self,
+        raw: TokenStream,
+        normalized: TokenStream,
+        key: TokenStream,
+    ) -> TokenStream {
+        let letters = match self {
+            Case::Fold => code!(__expected),
+            Case::FoldLetters => code!((__expected & (__expected << 1))),
+            Case::Exact | Case::Lower => return code! { (#key == #normalized) },
+        };
+        code! {{
+            let __expected: ::core::primitive::u64 = #key;
+            (#raw | ((#letters & 0x4040_4040_4040_4040) >> 1)) == __expected
+        }}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct Words {
     pub a: u64,
     pub b: u64,
@@ -42,7 +97,35 @@ impl Words {
         }
     }
 
-    pub(crate) fn tokens(min_len: usize, max_len: usize, ignore_case: bool) -> TokenStream {
+    pub(crate) fn padded(key: &[u8]) -> Self {
+        if key.len() < 8 {
+            let word = key
+                .iter()
+                .rev()
+                .fold(0, |word, &byte| word << 8 | u64::from(byte));
+            Words { a: word, b: word }
+        } else {
+            Words::of(key)
+        }
+    }
+
+    pub(crate) fn normalized(self, case: Case) -> Self {
+        match case {
+            Case::Fold | Case::FoldLetters => Words {
+                a: self.a | CASE_BITS,
+                b: self.b | CASE_BITS,
+            },
+            Case::Exact | Case::Lower => self,
+        }
+    }
+
+    pub(crate) fn normalized_tokens(case: Case) -> TokenStream {
+        let a = case.normalize(code!(__raw.0));
+        let b = case.normalize(code!(__raw.1));
+        code! { (#a, #b) }
+    }
+
+    pub(crate) fn tokens(min_len: usize, max_len: usize) -> TokenStream {
         let mut words = code! { (0u64, 0u64) };
         if min_len < 4 && max_len > 0 {
             let narrow = code! {
@@ -91,16 +174,7 @@ impl Words {
                 }
             };
         }
-        if ignore_case {
-            let lower_a = ascii_lowercase_tokens(code!(__words.0));
-            let lower_b = ascii_lowercase_tokens(code!(__words.1));
-            code! {{
-                let __words: (::core::primitive::u64, ::core::primitive::u64) = #words;
-                (#lower_a, #lower_b)
-            }}
-        } else {
-            words
-        }
+        words
     }
 }
 
@@ -114,14 +188,6 @@ fn ascii_lowercase_tokens(word: TokenStream) -> TokenStream {
             & 0x8080_8080_8080_8080;
         __word | (__upper >> 2)
     }}
-}
-
-pub(crate) fn lower_tokens(word: TokenStream, ignore_case: bool) -> TokenStream {
-    if ignore_case {
-        ascii_lowercase_tokens(word)
-    } else {
-        word
-    }
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -141,7 +207,7 @@ pub(crate) trait HashWord: Copy + Ord + ToTokens {
     fn bucket(self, buckets_len: usize) -> usize;
     fn slot(self, pilot: u8, slots_len: usize) -> usize;
     fn hash_short_tokens(seeds: &[Self; 3]) -> TokenStream;
-    fn hash_long_tokens(seeds: &[Self; 3], ignore_case: bool) -> TokenStream;
+    fn hash_long_tokens(seeds: &[Self; 3], case: Case) -> TokenStream;
     fn bucket_tokens(buckets_len: usize) -> TokenStream;
     fn slot_tokens(slots_len: usize) -> TokenStream;
     fn top(self, bits: u32) -> usize;
@@ -236,20 +302,14 @@ impl HashWord for u64 {
         }}
     }
 
-    fn hash_long_tokens(seeds: &[Self; 3], ignore_case: bool) -> TokenStream {
+    fn hash_long_tokens(seeds: &[Self; 3], case: Case) -> TokenStream {
         let [s0, s1, s2] = seeds;
-        let chunk = lower_tokens(
-            code!(::core::primitive::u64::from_le_bytes(*__chunk)),
-            ignore_case,
-        );
-        let last = lower_tokens(
-            code!(
-                __key
-                    .last_chunk::<8>()
-                    .map_or(0, |__last| ::core::primitive::u64::from_le_bytes(*__last))
-            ),
-            ignore_case,
-        );
+        let chunk = case.normalize(code!(::core::primitive::u64::from_le_bytes(*__chunk)));
+        let last = case.normalize(code!(
+            __key
+                .last_chunk::<8>()
+                .map_or(0, |__last| ::core::primitive::u64::from_le_bytes(*__last))
+        ));
         code! {{
             let mut __state = #s0 ^ (__len as ::core::primitive::u64).wrapping_mul(#s1);
             for __chunk in __key.as_chunks::<8>().0 {
@@ -357,10 +417,10 @@ impl HashWord for u32 {
         }}
     }
 
-    fn hash_long_tokens(seeds: &[Self; 3], ignore_case: bool) -> TokenStream {
+    fn hash_long_tokens(seeds: &[Self; 3], case: Case) -> TokenStream {
         let [s0, s1, s2] = seeds;
         let lower = |word: TokenStream| {
-            let word = lower_tokens(code!((#word) as ::core::primitive::u64), ignore_case);
+            let word = case.normalize(code!((#word) as ::core::primitive::u64));
             code!((#word) as ::core::primitive::u32)
         };
         let chunk = lower(code!(::core::primitive::u32::from_le_bytes(*__chunk)));

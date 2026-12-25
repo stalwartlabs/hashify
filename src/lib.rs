@@ -53,6 +53,12 @@ struct SetInput {
     keys: Punctuated<Key, Token![,]>,
 }
 
+struct WordsMapInput {
+    first: Expr,
+    last: Expr,
+    map: MapInput,
+}
+
 impl Parse for MapInput {
     fn parse(input: ParseStream) -> Result<Self> {
         let name: Expr = input.parse()?;
@@ -64,6 +70,29 @@ impl Parse for MapInput {
             name,
             value_type,
             pairs,
+        })
+    }
+}
+
+impl Parse for WordsMapInput {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let name: Expr = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let first: Expr = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let last: Expr = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let value_type: Type = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let pairs = input.parse_terminated(KeyValue::parse, Token![,])?;
+        Ok(WordsMapInput {
+            first,
+            last,
+            map: MapInput {
+                name,
+                value_type,
+                pairs,
+            },
         })
     }
 }
@@ -154,6 +183,15 @@ fn expand<'x>(
     payload: Payload<'_>,
     ignore_case: bool,
 ) -> TokenStream {
+    expand_with(keys, payload, ignore_case, |lookup| lookup.expand(name))
+}
+
+fn expand_with<'x>(
+    keys: impl Iterator<Item = &'x Key>,
+    payload: Payload<'_>,
+    ignore_case: bool,
+    tokens: impl FnOnce(Lookup<'_>) -> proc_macro2::TokenStream,
+) -> TokenStream {
     let lowercase: Vec<Key>;
     let keys: Vec<&[u8]> = if ignore_case {
         lowercase = keys.map(Key::to_lowercase).collect();
@@ -162,21 +200,35 @@ fn expand<'x>(
         keys.map(Key::as_bytes).collect()
     };
     Lookup::new(keys, payload, ignore_case)
-        .map_or_else(|error| error, |lookup| lookup.expand(name))
+        .map_or_else(|error| error, tokens)
         .into()
 }
 
 impl MapInput {
-    fn expand(&self, ignore_case: bool) -> TokenStream {
-        let payload = Payload::Value {
+    fn payload(&self) -> Payload<'_> {
+        Payload::Value {
             ty: &self.value_type,
             values: self.pairs.iter().map(|pair| &pair.value).collect(),
-        };
+        }
+    }
+
+    fn expand(&self, ignore_case: bool) -> TokenStream {
         expand(
             &self.name,
             self.pairs.iter().map(|pair| &pair.key),
-            payload,
+            self.payload(),
             ignore_case,
+        )
+    }
+}
+
+impl WordsMapInput {
+    fn expand(&self) -> TokenStream {
+        expand_with(
+            self.map.pairs.iter().map(|pair| &pair.key),
+            self.map.payload(),
+            true,
+            |lookup| lookup.expand_words(&self.map.name, &self.first, &self.last),
         )
     }
 }
@@ -210,6 +262,44 @@ pub fn map(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn map_ignore_case(input: TokenStream) -> TokenStream {
     parse_macro_input!(input as MapInput).expand(true)
+}
+
+/// [`map_ignore_case!`] for callers that already hold the ends of the key in
+/// registers: `map_ignore_case_words!(key, first, last, Type, "k" => value, ...)`.
+///
+/// `first` and `last` are the first and the last eight bytes of `key` as
+/// little-endian `u64` values, in any case. For a key shorter than eight bytes
+/// both are the whole key, padded with zero bytes at its end. They are
+/// evaluated before `key`. Other values never panic, but the lookup may then
+/// miss or return the entry of another key of the same length.
+///
+/// When two keys of the same length share their first and last eight bytes, the
+/// macro hashes the whole key instead, like [`map_ignore_case!`].
+///
+/// ```ignore
+/// fn header(name: &[u8]) -> Option<u8> {
+///     let (first, last) = match (name.first_chunk(), name.last_chunk()) {
+///         (Some(first), Some(last)) => (u64::from_le_bytes(*first), u64::from_le_bytes(*last)),
+///         _ => {
+///             let mut word = [0u8; 8];
+///             word[..name.len()].copy_from_slice(name);
+///             (u64::from_le_bytes(word), u64::from_le_bytes(word))
+///         }
+///     };
+///     hashify::map_ignore_case_words!(name, first, last, u8,
+///         "to" => 1,
+///         "subject" => 2,
+///         "content-type" => 3,
+///         "content-transfer-encoding" => 4,
+///     )
+///     .copied()
+/// }
+///
+/// assert_eq!(header(b"Content-Type"), Some(3));
+/// ```
+#[proc_macro]
+pub fn map_ignore_case_words(input: TokenStream) -> TokenStream {
+    parse_macro_input!(input as WordsMapInput).expand()
 }
 
 #[proc_macro]

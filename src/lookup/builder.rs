@@ -5,6 +5,7 @@
  */
 
 use super::hasher::HashWord;
+use proc_macro2::TokenStream;
 use std::collections::BinaryHeap;
 
 const LOAD_FACTORS_PER_MILLE: [u64; 5] = [1000, 995, 990, 980, 950];
@@ -21,6 +22,16 @@ pub(crate) struct Mphf<H> {
     pub seeds: [H; 3],
     pub pilots: Vec<u8>,
     pub slots: Vec<Option<usize>>,
+}
+
+impl<H: HashWord> Mphf<H> {
+    pub(crate) fn words_hash_tokens(&self) -> TokenStream {
+        if self.pilots.is_empty() {
+            H::hash_flat_tokens(&self.seeds)
+        } else {
+            H::hash_short_tokens(&self.seeds)
+        }
+    }
 }
 
 pub(crate) fn build<H: HashWord, K>(

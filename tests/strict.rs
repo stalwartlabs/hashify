@@ -18,6 +18,24 @@ macro_rules! lookups {
                 hashify::map_ignore_case!(key, &'static str, $($key => $key,)*)
             }
 
+            fn map_ignore_case_words(key: &[u8]) -> Option<&'static &'static str> {
+                let mut first = [0; 8];
+                let mut last = [0; 8];
+                for (out, byte) in first.iter_mut().zip(key) {
+                    *out = *byte;
+                }
+                for (out, byte) in last.iter_mut().zip(key.last_chunk::<8>().map_or(key, |last| last)) {
+                    *out = *byte;
+                }
+                hashify::map_ignore_case_words!(
+                    key,
+                    u64::from_le_bytes(first),
+                    u64::from_le_bytes(last),
+                    &'static str,
+                    $($key => $key,)*
+                )
+            }
+
             fn set(key: &[u8]) -> bool {
                 hashify::set!(key, $($key,)*)
             }
@@ -75,6 +93,7 @@ macro_rules! lookups {
                     let upper = key.to_ascii_uppercase();
                     assert_eq!(map(key.as_bytes()), Some(&key));
                     assert_eq!(map_ignore_case(upper.as_bytes()), Some(&key));
+                    assert_eq!(map_ignore_case_words(upper.as_bytes()), Some(&key));
                     assert!(set(key.as_bytes()));
                     assert!(set_ignore_case(upper.as_bytes()));
                     assert_eq!(fnc_map(key.as_bytes()), Some(key));
@@ -83,6 +102,7 @@ macro_rules! lookups {
                 for miss in [&b"missing"[..], b"", b"a key that is not in any of the maps"] {
                     assert_eq!(map(miss), None);
                     assert_eq!(map_ignore_case(miss), None);
+                    assert_eq!(map_ignore_case_words(miss), None);
                     assert!(!set(miss));
                     assert!(!set_ignore_case(miss));
                     assert_eq!(fnc_map(miss), None);
